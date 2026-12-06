@@ -1,0 +1,30 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    # macOS only: the tool is built on Carbon and IOKit.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: build
+        run: swift build
+      - name: test
+        run: swift test
+      # The same steps the release runs, so that a broken release build or
+      # cask shows up here and not on a tag.
+      - name: release archive
+        run: scripts/build-release.sh 0.0.0
+      - name: cask
+        run: |
+          sha256="$(shasum -a 256 dist/kbd-layout-switcher_0.0.0_darwin_universal.tar.gz | cut -d ' ' -f 1)"
+          mkdir -p dist/Casks
+          scripts/render-cask.sh 0.0.0 "$sha256" > dist/Casks/kbd-layout-switcher.rb
+          brew style dist/Casks/kbd-layout-switcher.rb

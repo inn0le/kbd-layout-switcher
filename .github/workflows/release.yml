@@ -1,0 +1,96 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+# Two jobs, so that a failed one can be re-run on its own: `tap` works from
+# the published release, not from anything `release` left behind.
+jobs:
+  release:
+    runs-on: macos-latest
+    # Only this job writes to this repository: it creates the release.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: version from the tag
+        id: version
+        run: |
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "tag $GITHUB_REF_NAME is not vN.N.N" >&2
+            exit 1
+          fi
+          echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+      - name: test
+        run: swift test
+      - name: release archive
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: scripts/build-release.sh "$VERSION"
+      - name: checksums
+        working-directory: dist
+        run: shasum -a 256 *.tar.gz > checksums.txt
+      - name: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # Skipped when the release is already there, so that "Re-run all
+        # jobs" after a failed `tap` still gets as far as `tap`.
+        run: |
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            echo "release $GITHUB_REF_NAME already exists; leaving it as it is"
+            exit 0
+          fi
+          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/checksums.txt \
+            --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
+
+  tap:
+    needs: release
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: inn0le/homebrew-tap
+          path: tap
+          # Fine-grained token with Contents: write on inn0le/homebrew-tap only.
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+      # The checksum is taken from what users will download, not from a
+      # build of this job.
+      - name: download the published archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "$GITHUB_REF_NAME" --pattern '*.tar.gz' --dir published
+      - name: render the cask
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          # A re-run of this job for an old tag must not move the tap back.
+          cask=tap/Casks/kbd-layout-switcher.rb
+          if [[ -f "$cask" ]]; then
+            current="$(sed -n 's/^  version "\(.*\)"$/\1/p' "$cask")"
+            newest="$(printf '%s\n%s\n' "$current" "$version" | sort -V | tail -n 1)"
+            if [[ -n "$current" && "$current" != "$version" && "$newest" == "$current" ]]; then
+              echo "the tap already has $current, which is newer than $version; leaving it alone"
+              exit 0
+            fi
+          fi
+          sha256="$(shasum -a 256 "published/kbd-layout-switcher_${version}_darwin_universal.tar.gz" | cut -d ' ' -f 1)"
+          mkdir -p tap/Casks
+          scripts/render-cask.sh "$version" "$sha256" > tap/Casks/kbd-layout-switcher.rb
+          brew style tap/Casks/kbd-layout-switcher.rb
+      - name: commit to the tap
+        working-directory: tap
+        run: |
+          git add Casks/kbd-layout-switcher.rb
+          if git diff --cached --quiet; then
+            echo "the cask is already up to date"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "kbd-layout-switcher $GITHUB_REF_NAME"
+          git push
